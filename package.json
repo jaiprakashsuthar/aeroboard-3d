@@ -9,22 +9,22 @@
     "preview": "vite preview"
   },
   "dependencies": {
-    "@fontsource-variable/jetbrains-mono": "^6.0.2",
-    "@fontsource-variable/space-grotesk": "^6.0.2",
+    "@types/three": "^0.188.0",
+    "assemblyscript": "^0.28.21",
     "clsx": "2.1.1",
+    "puppeteer": "^24.43.1",
     "react": "19.2.6",
     "react-dom": "19.2.6",
     "tailwind-merge": "3.4.0",
-    "three": "^0.188.0"
+    "three": "^0.188.0",
+    "vitest": "^4.1.12"
   },
   "devDependencies": {
     "@tailwindcss/vite": "4.1.17",
     "@types/node": "22.19.17",
     "@types/react": "19.2.7",
     "@types/react-dom": "19.2.3",
-    "@types/three": "^0.188.0",
     "@vitejs/plugin-react": "5.1.1",
-    "playwright": "^1.66.1",
     "tailwindcss": "4.1.17",
     "typescript": "5.9.3",
     "vite": "7.3.7",

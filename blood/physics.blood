@@ -1,0 +1,865 @@
+namespace aeroboard_3d
+
+// ============================================================================
+// AEROBOARD-3D · PHASE 2 — rigid-body flight physics (Blood → wasm32).
+//
+// Frame: y is up, forward is -Z (same convention as Phase 1).
+// Units: SI (m, s, kg, N, rad).
+//
+// Model
+//   * Gravity, rotor lift along the board's body-up axis, and linear drag.
+//   * Tilt thrust: pitch/roll rotate the lift vector, so W/A/S/D push the board
+//     forward/back/left/right. Vertical lift is reduced by cos(tilt).
+//   * Rotor spool inertia: delivered lift chases the Space command with a time
+//     constant, so thrust itself has inertia.
+//   * Attitude is a diagonal-inertia rigid body per axis (pitch and roll are
+//     independent second-order systems). Cross-coupling and gyroscopics are
+//     neglected; the model is intended for |tilt| <= 60 deg.
+//   * Two control laws, toggled with T:
+//       RAW (mode 0)  – tilt keys apply torque directly. No self-levelling:
+//                       the board keeps its lean. Friction is negligible, so
+//                       momentum drifts.
+//       AMO (mode 1)  – AMO auto-stabilizer. A PD attitude loop holds a lean
+//                       command (tilt keys) or returns to level (keys released),
+//                       and horizontal drift is bled off.
+//
+// Integration: semi-implicit Euler at a fixed internal substep.
+// State is a flat @repr(C) struct owned by the caller (JavaScript) and passed
+// by pointer, because Blood has no mutable globals.
+//
+// Layering: the @export functions are thin wrappers over plain helpers
+// (init_body, advance). Blood only lets exports be called from tests, so the
+// tests and the exports both go through the plain helpers.
+// ============================================================================
+
+// ---- physical constants ----------------------------------------------------
+pub const GRAVITY: f64 = 9.81
+pub const MASS: f64 = 1.0
+pub const LIFT_MAX_N: f64 = 15.7            // 1.6 g: full Space climbs ~6 m/s^2 net
+pub const BOOST_EXTRA_N: f64 = 7.4          // afterburner surge above LIFT_MAX_N
+pub const BOOST_DRAIN_PER_S: f64 = 0.15     // cell drain while boosting
+pub const BOOST_REGEN_PER_S: f64 = 0.065    // cell regen when off boost
+pub const THRUST_TAU_S: f64 = 0.18          // rotor spool-up time constant
+pub const INERTIA: f64 = 1.0                // kg m^2, pitch and roll axes
+pub const YAW_RATE_MAX: f64 = 1.9           // rad/s, direct yaw-rate command
+pub const LIN_DRAG: f64 = 0.02              // 1/s, near-frictionless: momentum persists
+pub const ROT_FRICTION: f64 = 0.15          // N m s/rad, rotational friction
+
+// ---- raw manual mode -------------------------------------------------------
+pub const RAW_TORQUE_MAX_NM: f64 = 2.5      // tilt authority in raw mode
+
+// ---- AMO auto-stabilizer ---------------------------------------------------
+pub const AMO_MAX_LEAN_RAD: f64 = 0.5       // lean command ceiling, ~29 deg
+pub const AMO_KP: f64 = 36.0                // attitude stiffness: omega_n = 6 rad/s
+pub const AMO_KD: f64 = 10.8                // attitude damping: zeta = 0.9
+pub const AMO_TORQUE_LIMIT_NM: f64 = 6.0
+pub const AMO_DRIFT_GAIN_IDLE: f64 = 0.6   // 1/s horizontal drift bleed, hands-off
+pub const AMO_DRIFT_GAIN_TILT: f64 = 0.1   // 1/s horizontal drift bleed, while tilting
+
+// ---- limits, contact, integration -----------------------------------------
+pub const MAX_ATTITUDE_RAD: f64 = 1.05      // hard attitude limit, ~60 deg
+pub const WALL_MARGIN_M: f64 = 1.2          // board half-width kept off the canyon wall
+pub const WALL_RESTITUTION: f64 = 0.4
+pub const GROUND_RESTITUTION: f64 = 0.2
+pub const GROUND_FRICTION_PER_S: f64 = 4.0
+pub const SUBSTEP_S: f64 = 0.004            // 250 Hz internal integration
+pub const MAX_FRAME_S: f64 = 0.1            // frame times above this are clamped
+pub const TWO_PI: f64 = 6.283185307179586
+pub const PI_VALUE: f64 = 3.141592653589793
+
+// ---- state -----------------------------------------------------------------
+// All fields are f64 so the layout is 8 bytes per field with no padding.
+// JavaScript reads/writes it as a Float64Array at the struct pointer.
+@repr(C)
+pub struct RigidBody {
+    px: f64 = 0.0,
+    py: f64 = 0.0,
+    pz: f64 = 0.0,
+    vx: f64 = 0.0,
+    vy: f64 = 0.0,
+    vz: f64 = 0.0,
+    pitch: f64 = 0.0,      // nose-up positive, rad
+    roll: f64 = 0.0,       // positive leans the thrust toward -X (left), rad
+    yaw: f64 = 0.0,        // heading, rad
+    wp: f64 = 0.0,         // pitch rate, rad/s
+    wr: f64 = 0.0,         // roll rate, rad/s
+    wy: f64 = 0.0,         // yaw rate, rad/s
+    thrust: f64 = 0.0,     // delivered lift, N (spooled)
+    mode: f64 = 0.0,       // 0 = raw manual, 1 = AMO auto-stabilizer
+    time: f64 = 0.0,       // simulated seconds
+    flags: f64 = 0.0,      // last frame: bit 0 ground, bit 1 attitude limit, bit 2 canyon wall
+    tilt: f64 = 0.0,       // combined lean magnitude, rad
+    boost: f64 = 0.0,      // 1 = afterburner requested
+    boost_mix: f64 = 0.0,  // smoothed 0..1 afterburner spool
+    energy: f64 = 1.0,     // 0..1 afterburner lift-cell charge
+    hover_hold: f64 = 0.0, // 1 = AMO altitude hold when lift input is idle
+    hover_alt: f64 = 8.0,  // target altitude (m) for AMO altitude hold
+}
+
+// ---- helpers ----------------------------------------------------------------
+fn sat(x: f64, lim: f64) -> f64 {
+    std.f64.clamp(x, 0.0 - lim, lim)
+}
+
+fn unit01(x: f64) -> f64 {
+    std.f64.clamp(x, 0.0, 1.0)
+}
+
+fn fabs(x: f64) -> f64 {
+    std.f64.max(x, 0.0 - x)
+}
+
+fn near(a: f64, b: f64, tol: f64) -> bool {
+    fabs(a - b) <= tol
+}
+
+// Canyon half-width at depth z. Same profile as the Phase 1 renderer, so the
+// walls the player sees are the walls the physics enforces.
+fn canyon_half_width(z: f64) -> f64 {
+    24.0 + 7.0 * std.f64.sin(z * 0.018) + 3.0 * std.f64.sin(z * 0.043 + 1.7)
+}
+
+// Body-up axis in world coordinates for R = Ry(yaw) * Rx(pitch) * Rz(roll).
+fn up_x(p: f64, r: f64, y: f64) -> f64 {
+    0.0 - std.f64.sin(r) * std.f64.cos(y) + std.f64.cos(r) * std.f64.sin(p) * std.f64.sin(y)
+}
+
+fn up_y(p: f64, r: f64) -> f64 {
+    std.f64.cos(r) * std.f64.cos(p)
+}
+
+fn up_z(p: f64, r: f64, y: f64) -> f64 {
+    std.f64.sin(r) * std.f64.sin(y) + std.f64.cos(r) * std.f64.sin(p) * std.f64.cos(y)
+}
+
+// ---- one fixed substep ------------------------------------------------------
+// Returns contact bits: 1 = ground, 2 = attitude limit.
+fn substep(mut b: RigidBody, h: f64, lift_in: f64, fwd_in: f64, strafe_in: f64, yaw_in: f64) -> i32 {
+    let amo = b.mode > 0.5
+    let tilting = fwd_in != 0.0 || strafe_in != 0.0
+
+    // 0. afterburner spool & energy cell
+    let boosting = b.boost > 0.5 && b.energy > 0.02
+    let b_target = if boosting { 1.0 } else { 0.0 }
+    b.boost_mix = b.boost_mix + (b_target - b.boost_mix) * std.f64.min(1.0, h * 7.0)
+    if boosting {
+        b.energy = std.f64.max(0.0, b.energy - BOOST_DRAIN_PER_S * h)
+    } else {
+        b.energy = std.f64.min(1.0, b.energy + BOOST_REGEN_PER_S * h)
+    }
+
+    // 1. rotor spool: delivered lift chases the command with inertia
+    let lift_u = unit01(lift_in)
+    let thrust_cmd = lift_u * LIFT_MAX_N
+    if amo && b.hover_hold > 0.5 && fabs(lift_in) < 0.01 {
+        // Closed-loop PD altitude hold keeps the board poised at hover_alt
+        // while letting Space climb and Shift dive immediately.
+        let alt_err = b.hover_alt - b.py
+        let need = GRAVITY + alt_err * 3.6 - b.vy * 2.8
+        thrust_cmd = std.f64.clamp(need, 0.0, LIFT_MAX_N)
+    }
+    if b.boost_mix > 0.01 {
+        // Boost amplifies climb and offsets tilt cosine loss for surging speed
+        thrust_cmd = std.f64.min(LIFT_MAX_N + BOOST_EXTRA_N, thrust_cmd + b.boost_mix * (GRAVITY * 0.42 + BOOST_EXTRA_N * lift_u))
+    }
+    let alpha = std.f64.min(1.0, h / THRUST_TAU_S)
+    b.thrust = b.thrust + (thrust_cmd - b.thrust) * alpha
+
+    // 2. pitch torque
+    let tq_p = if amo {
+        let target_p = 0.0 - fwd_in * AMO_MAX_LEAN_RAD
+        sat(AMO_KP * (target_p - b.pitch) - AMO_KD * b.wp, AMO_TORQUE_LIMIT_NM)
+    } else {
+        0.0 - fwd_in * RAW_TORQUE_MAX_NM - ROT_FRICTION * b.wp
+    }
+    b.wp = b.wp + (tq_p / INERTIA) * h
+    b.pitch = b.pitch + b.wp * h
+
+    // 3. roll torque (positive roll leans thrust left, so D = right = negative roll)
+    let tq_r = if amo {
+        let target_r = 0.0 - strafe_in * AMO_MAX_LEAN_RAD
+        sat(AMO_KP * (target_r - b.roll) - AMO_KD * b.wr, AMO_TORQUE_LIMIT_NM)
+    } else {
+        0.0 - strafe_in * RAW_TORQUE_MAX_NM - ROT_FRICTION * b.wr
+    }
+    b.wr = b.wr + (tq_r / INERTIA) * h
+    b.roll = b.roll + b.wr * h
+
+    // 4. attitude limits (a hard stop also kills the rate that drove it there)
+    let limited = false
+    if b.pitch > MAX_ATTITUDE_RAD {
+        b.pitch = MAX_ATTITUDE_RAD
+        if b.wp > 0.0 { b.wp = 0.0 }
+        limited = true
+    }
+    if b.pitch < 0.0 - MAX_ATTITUDE_RAD {
+        b.pitch = 0.0 - MAX_ATTITUDE_RAD
+        if b.wp < 0.0 { b.wp = 0.0 }
+        limited = true
+    }
+    if b.roll > MAX_ATTITUDE_RAD {
+        b.roll = MAX_ATTITUDE_RAD
+        if b.wr > 0.0 { b.wr = 0.0 }
+        limited = true
+    }
+    if b.roll < 0.0 - MAX_ATTITUDE_RAD {
+        b.roll = 0.0 - MAX_ATTITUDE_RAD
+        if b.wr < 0.0 { b.wr = 0.0 }
+        limited = true
+    }
+
+    // 5. yaw: direct rate command in both modes, heading wrapped to [-pi, pi)
+    b.wy = yaw_in * YAW_RATE_MAX
+    b.yaw = std.f64.rem_euclid(b.yaw + b.wy * h + PI_VALUE, TWO_PI) - PI_VALUE
+
+    // 6. translation: lift along body-up, gravity, drag
+    let ux = up_x(b.pitch, b.roll, b.yaw)
+    let uy = up_y(b.pitch, b.roll)
+    let uz = up_z(b.pitch, b.roll, b.yaw)
+    let damp_h = if amo {
+        if tilting { AMO_DRIFT_GAIN_TILT } else { AMO_DRIFT_GAIN_IDLE }
+    } else {
+        LIN_DRAG
+    }
+    // Nose-forward vector for exhilarating afterburner thrust along the board heading
+    let boost_push = b.boost_mix * 19.0
+    let bx = 0.0 - std.f64.sin(b.yaw) * (strafe_in * boost_push * 0.65)
+    let bz = 0.0 - std.f64.cos(b.yaw) * (fwd_in * boost_push)
+    b.vx = b.vx + ((b.thrust * ux + bx) / MASS - damp_h * b.vx) * h
+    b.vy = b.vy + (b.thrust * uy / MASS - GRAVITY - LIN_DRAG * b.vy) * h
+    b.vz = b.vz + ((b.thrust * uz + bz) / MASS - damp_h * b.vz) * h
+    b.px = b.px + b.vx * h
+    b.py = b.py + b.vy * h
+    b.pz = b.pz + b.vz * h
+
+    // 7. canyon walls: clamp to the profile and reflect lateral velocity
+    let walled = false
+    let hw = canyon_half_width(b.pz) - WALL_MARGIN_M
+    if b.px > hw {
+        b.px = hw
+        if b.vx > 0.0 { b.vx = 0.0 - b.vx * WALL_RESTITUTION }
+        walled = true
+    }
+    if b.px < 0.0 - hw {
+        b.px = 0.0 - hw
+        if b.vx < 0.0 { b.vx = 0.0 - b.vx * WALL_RESTITUTION }
+        walled = true
+    }
+
+    // 8. ground contact: floor at y = 0 with restitution and friction
+    let grounded = false
+    if b.py <= 0.0 {
+        b.py = 0.0
+        if b.vy < 0.0 { b.vy = 0.0 - b.vy * GROUND_RESTITUTION }
+        let fr = std.f64.min(1.0, GROUND_FRICTION_PER_S * h)
+        b.vx = b.vx - b.vx * fr
+        b.vz = b.vz - b.vz * fr
+        grounded = true
+    }
+
+    b.tilt = std.f64.sqrt(b.pitch * b.pitch + b.roll * b.roll)
+    b.time = b.time + h
+
+    let g_bit = if grounded { 1 } else { 0 }
+    let l_bit = if limited { 2 } else { 0 }
+    let w_bit = if walled { 4 } else { 0 }
+    g_bit + l_bit + w_bit
+}
+
+// ---- plain helpers (used by the exports and by the tests) -------------------
+
+// Standing start at height h0 in the given mode (0 raw, 1 AMO).
+fn init_body(mut b: RigidBody, h0: f64, amo: i32) {
+    b.px = 0.0
+    b.py = h0
+    b.pz = 0.0
+    b.vx = 0.0
+    b.vy = 0.0
+    b.vz = 0.0
+    b.pitch = 0.0
+    b.roll = 0.0
+    b.yaw = 0.0
+    b.wp = 0.0
+    b.wr = 0.0
+    b.wy = 0.0
+    b.thrust = 0.0
+    b.mode = if amo == 1 { 1.0 } else { 0.0 }
+    b.time = 0.0
+    b.flags = 0.0
+    b.tilt = 0.0
+    b.boost = 0.0
+    b.boost_mix = 0.0
+    b.energy = 1.0
+    b.hover_hold = 0.0
+    b.hover_alt = if h0 > 2.0 { h0 } else { 8.0 }
+}
+
+// Advance the body by dt seconds with fixed controls. Returns contact bits.
+fn advance(mut b: RigidBody, dt: f64, lift_in: f64, fwd_in: f64, strafe_in: f64, yaw_in: f64) -> i32 {
+    let frame = std.f64.clamp(dt, 0.0, MAX_FRAME_S)
+    let n = std.f64.ceil(frame / SUBSTEP_S).to_u64()
+    if n == 0 {
+        b.flags = 0.0
+        return 0
+    }
+    let h = frame / n.to_f64()
+    let ground_any = false
+    let limit_any = false
+    let wall_any = false
+    for _ in 0..n {
+        let bits = substep(mut b, h, lift_in, fwd_in, strafe_in, yaw_in)
+        if bits % 2 == 1 { ground_any = true }
+        if (bits / 2) % 2 == 1 { limit_any = true }
+        if bits >= 4 { wall_any = true }
+    }
+    let g_bit = if ground_any { 1 } else { 0 }
+    let l_bit = if limit_any { 2 } else { 0 }
+    let w_bit = if wall_any { 4 } else { 0 }
+    let out = g_bit + l_bit + w_bit
+    b.flags = out.to_f64()
+    out
+}
+
+// ---- exports (called from JavaScript) ----------------------------------------
+
+// Number of f64 fields in RigidBody. JavaScript checks this against its layout.
+@export("aero_field_count")
+pub fn aero_field_count() -> i32 {
+    22
+}
+
+// Reset the body to a standing start at height h0 in the chosen mode (0 raw, 1 AMO).
+@export("aero_init")
+pub fn aero_init(mut b: RigidBody, h0: f64, amo: i32) {
+    init_body(mut b, h0, amo)
+}
+
+// Set the control law explicitly. Returns the active mode (0 or 1).
+@export("aero_set_mode")
+pub fn aero_set_mode(mut b: RigidBody, amo: i32) -> i32 {
+    if amo == 1 {
+        b.mode = 1.0
+        1
+    } else {
+        b.mode = 0.0
+        0
+    }
+}
+
+// Flip between RAW and AMO (the T key). Returns the new mode.
+@export("aero_toggle_mode")
+pub fn aero_toggle_mode(mut b: RigidBody) -> i32 {
+    if b.mode > 0.5 {
+        b.mode = 0.0
+        0
+    } else {
+        b.mode = 1.0
+        1
+    }
+}
+
+// Advance the body by dt seconds using the current controls.
+//   lift_in   0..1    Space
+//   fwd_in   -1..1    W = +1 (tilt nose-down, thrust forward), S = -1
+//   strafe_in -1..1   D = +1 (right), A = -1 (left)
+//   yaw_in   -1..1    E = +1, Q = -1
+// Returns contact bits for this frame: 1 = ground, 2 = attitude limit, 4 = canyon wall.
+@export("aero_step")
+pub fn aero_step(mut b: RigidBody, dt: f64, lift_in: f64, fwd_in: f64, strafe_in: f64, yaw_in: f64) -> i32 {
+    advance(mut b, dt, lift_in, fwd_in, strafe_in, yaw_in)
+}
+
+// Toggle afterburner boost (1 = on, 0 = off). Returns new state.
+@export("aero_set_boost")
+pub fn aero_set_boost(mut b: RigidBody, active: i32) -> i32 {
+    if active == 1 {
+        b.boost = 1.0
+        1
+    } else {
+        b.boost = 0.0
+        0
+    }
+}
+
+// Enable/disable AMO altitude hold and set its target altitude (m).
+@export("aero_set_hover_hold")
+pub fn aero_set_hover_hold(mut b: RigidBody, active: i32, target_alt: f64) {
+    b.hover_hold = if active == 1 { 1.0 } else { 0.0 }
+    b.hover_alt = std.f64.clamp(target_alt, 2.0, 30.0)
+}
+
+// Shift body along Z (used when the endless canyon wraps).
+@export("aero_shift_z")
+pub fn aero_shift_z(mut b: RigidBody, dz: f64) {
+    b.pz = b.pz + dz
+}
+
+// ============================================================================
+// Verification
+// ============================================================================
+
+// Advance a body for `secs` seconds at 60 Hz with fixed controls.
+fn run(move b: RigidBody, secs: f64, lift_in: f64, fwd_in: f64, strafe_in: f64, yaw_in: f64) -> RigidBody {
+    let c = b
+    let steps = (secs * 60.0).to_u64()
+    for _ in 0..steps {
+        advance(mut c, 1.0 / 60.0, lift_in, fwd_in, strafe_in, yaw_in)
+    }
+    c
+}
+
+// Hover lift fraction: lift_in * LIFT_MAX_N == m g.
+fn hover_lift() -> f64 {
+    GRAVITY * MASS / LIFT_MAX_N
+}
+
+fn mode_body(amo: i32, h0: f64) -> RigidBody {
+    let b = RigidBody { py: h0 }
+    init_body(mut b, h0, amo)
+    b
+}
+
+test "field count matches the RigidBody layout" {
+    assert aero_field_count() == 22
+}
+
+test "gravity pulls an unpowered board down" {
+    let b = run(mode_body(0, 50.0), 1.0, 0.0, 0.0, 0.0, 0.0)
+    assert b.vy < -9.0
+    assert b.py < 46.0
+}
+
+test "ground contact stops the fall and never goes below y = 0" {
+    let b = run(mode_body(0, 2.0), 3.0, 0.0, 0.0, 0.0, 0.0)
+    assert b.py >= 0.0
+    assert b.py < 0.01
+}
+
+test "space (lift) produces upward acceleration" {
+    let b = run(mode_body(0, 10.0), 1.0, 1.0, 0.0, 0.0, 0.0)
+    assert b.vy > 3.0
+    assert b.py > 10.0
+}
+
+test "lift spools up with rotor inertia, not instantly" {
+    let b = run(mode_body(0, 10.0), 0.05, 1.0, 0.0, 0.0, 0.0)
+    assert b.thrust > 0.0
+    assert b.thrust < LIFT_MAX_N * 0.6
+}
+
+test "hover lift cancels gravity once the rotors are spooled" {
+    // Start with the rotors already at hover thrust (m g). The spool-up
+    // transient is covered by the inertia test; here the steady state must hold.
+    let b = mode_body(0, 30.0)
+    b.thrust = hover_lift() * LIFT_MAX_N
+    let h = run(b, 3.0, hover_lift(), 0.0, 0.0, 0.0)
+    assert near(h.vy, 0.0, 0.05)
+    assert near(h.py, 30.0, 0.05)
+}
+
+test "W tilts the thrust forward (-Z) with no lateral drift" {
+    let b = run(mode_body(0, 30.0), 0.5, hover_lift(), 1.0, 0.0, 0.0)
+    assert b.pitch < -0.1
+    assert b.vz < -0.1
+    assert near(b.vx, 0.0, 1e-9)
+}
+
+test "S tilts the thrust backward (+Z)" {
+    let b = run(mode_body(0, 30.0), 0.5, hover_lift(), -1.0, 0.0, 0.0)
+    assert b.pitch > 0.1
+    assert b.vz > 0.1
+}
+
+test "A strafes left (-X) through roll" {
+    let b = run(mode_body(0, 30.0), 0.5, hover_lift(), 0.0, -1.0, 0.0)
+    assert b.roll > 0.1
+    assert b.vx < -0.1
+    assert near(b.vz, 0.0, 1e-9)
+}
+
+test "D strafes right (+X), mirror of A" {
+    let b = run(mode_body(0, 30.0), 0.5, hover_lift(), 0.0, 1.0, 0.0)
+    assert b.roll < -0.1
+    assert b.vx > 0.1
+}
+
+test "tilt thrust: a leaning board accelerates along its lean" {
+    // Full lift with a forward lean must produce forward acceleration
+    // that a level board with the same lift does not.
+    let level = run(mode_body(0, 30.0), 1.0, 1.0, 0.0, 0.0, 0.0)
+    let leaned = run(mode_body(0, 30.0), 1.0, 1.0, 1.0, 0.0, 0.0)
+    assert near(level.vz, 0.0, 1e-9)
+    assert leaned.vz < -1.0
+}
+
+test "RAW mode does not self-level after release" {
+    let tilted = run(mode_body(0, 30.0), 0.5, hover_lift(), 1.0, 0.0, 0.0)
+    let after = run(tilted, 2.0, hover_lift(), 0.0, 0.0, 0.0)
+    assert after.pitch < -0.2
+}
+
+test "AMO auto-stabilizer returns the board to level after release" {
+    let tilted = run(mode_body(1, 30.0), 0.5, hover_lift(), 1.0, 0.0, 0.0)
+    assert tilted.pitch < -0.1
+    let after = run(tilted, 2.0, hover_lift(), 0.0, 0.0, 0.0)
+    assert near(after.pitch, 0.0, 0.02)
+    assert near(after.wp, 0.0, 0.05)
+}
+
+test "AMO damping: no overshoot past level after release" {
+    let b = run(mode_body(1, 30.0), 0.5, hover_lift(), 1.0, 0.0, 0.0)
+    let p0 = b.pitch
+    let worst = 0.0
+    for _ in 0..120 {
+        advance(mut b, 1.0 / 60.0, hover_lift(), 0.0, 0.0, 0.0)
+        if b.pitch > worst { worst = b.pitch }
+    }
+    // The lean before release was p0 (negative). A damped return must not
+    // swing past level by more than 20% of that lean magnitude.
+    assert worst < (0.0 - p0) * 0.2
+}
+
+test "AMO damping: pitch rate decays from its peak after release" {
+    // Releasing the lean makes the PD loop accelerate the board back toward
+    // level, so the rate rises first. The damping property is that it then
+    // decays: after one second the rate must be a small fraction of its peak.
+    let b = run(mode_body(1, 30.0), 0.5, hover_lift(), 1.0, 0.0, 0.0)
+    let peak = 0.0
+    for _ in 0..60 {
+        advance(mut b, 1.0 / 60.0, hover_lift(), 0.0, 0.0, 0.0)
+        if fabs(b.wp) > peak { peak = fabs(b.wp) }
+    }
+    let late = fabs(b.wp)
+    assert peak > 0.05
+    assert late < 0.25 * peak
+}
+
+test "AMO damps horizontal drift much faster than RAW" {
+    let raw = mode_body(0, 30.0)
+    raw.vx = 5.0
+    let amo = mode_body(1, 30.0)
+    amo.vx = 5.0
+    let r = run(raw, 3.0, hover_lift(), 0.0, 0.0, 0.0)
+    let a = run(amo, 3.0, hover_lift(), 0.0, 0.0, 0.0)
+    assert r.vx > 4.0
+    assert a.vx < 1.0
+}
+
+test "lean is clamped at the hard attitude limit" {
+    let b = run(mode_body(0, 30.0), 5.0, hover_lift(), 1.0, 0.0, 0.0)
+    assert b.pitch >= 0.0 - MAX_ATTITUDE_RAD - 1e-9
+    assert b.pitch <= 0.0 - MAX_ATTITUDE_RAD + 1e-9
+    assert b.flags >= 2.0
+}
+
+test "canyon wall clamps the board inside the profile and reflects it" {
+    let b = mode_body(1, 30.0)
+    b.px = 40.0
+    b.vx = 6.0
+    let bits = advance(mut b, 1.0 / 60.0, hover_lift(), 0.0, 0.0, 0.0)
+    assert b.px <= canyon_half_width(b.pz) - WALL_MARGIN_M + 1e-9
+    assert b.vx < 0.0
+    assert bits >= 4
+}
+
+test "T toggles between RAW and AMO" {
+    let b = mode_body(0, 10.0)
+    assert aero_toggle_mode(mut b) == 1
+    assert b.mode > 0.5
+    assert aero_toggle_mode(mut b) == 0
+    assert b.mode < 0.5
+}
+
+test "a huge frame time is clamped and stays finite" {
+    let b = mode_body(1, 30.0)
+    advance(mut b, 5.0, hover_lift(), 1.0, 0.0, 0.0)
+    assert std.f64.is_finite(b.py)
+    assert std.f64.is_finite(b.pitch)
+    assert near(b.time, MAX_FRAME_S, 1e-9)
+}
+
+// ============================================================================
+// PHASE 3 — checkpoint course (Blood-owned).
+//
+// A sequence of 8 checkpoint rings through the canyon. The course owns the
+// ring coordinates, the active ring index, the pass-detection radius, the
+// cleared count, and the course timer. The renderer and HUD read this state
+// through the exports below; ring-pass detection happens here, in Blood.
+//
+// Ring layout: a deterministic slalom down the canyon (−Z). Ring i sits at
+//   z = −(60 + 85 i)          i = 0..7
+//   x =  12 sin(0.9 i)
+//   y =   8 + 4 sin(1.3 i + 0.5)
+// All rings stay inside the canyon profile (|x| ≤ 12, 4 ≤ y ≤ 12).
+// ============================================================================
+
+pub const COURSE_RINGS: i64 = 8
+pub const COURSE_PASS_RADIUS_M: f64 = 6.5
+
+/// Course state. `rings` is 8 × (x, y, z) = 24 f64, so the whole struct is a
+/// flat @repr(C) block the JS side can view as a Float64Array.
+@repr(C)
+pub struct CourseState {
+    rings: [f64; 24] = [0.0; 24],
+    active: i64 = 0,
+    cleared: i64 = 0,
+    timer: f64 = 0.0,
+    radius: f64 = COURSE_PASS_RADIUS_M,
+    best_time: f64 = 0.0,
+    last_split: f64 = 0.0,
+    laps: i64 = 0,
+}
+
+fn course_ring_x(i: i64) -> f64 {
+    12.0 * std.f64.sin(i.to_f64() * 0.9)
+}
+
+fn course_ring_y(i: i64) -> f64 {
+    8.0 + 4.0 * std.f64.sin(i.to_f64() * 1.3 + 0.5)
+}
+
+fn course_ring_z(i: i64) -> f64 {
+    0.0 - (60.0 + i.to_f64() * 85.0)
+}
+
+/// Plain helper: reset the course and lay out the 8 rings. Both the export and
+/// the test helper call this (exports may only be called from tests/main).
+fn course_reset(mut c: CourseState) {
+    c.active = 0
+    c.cleared = 0
+    c.timer = 0.0
+    c.radius = COURSE_PASS_RADIUS_M
+    c.best_time = 0.0
+    c.last_split = 0.0
+    c.laps = 0
+    let n: u64 = COURSE_RINGS.to_u64()
+    for i in 0..n {
+        let idx: i64 = i.to_i64()
+        c.rings[i * 3] = course_ring_x(idx)
+        c.rings[i * 3 + 1] = course_ring_y(idx)
+        c.rings[i * 3 + 2] = course_ring_z(idx)
+    }
+}
+
+/// Reset the course and lay out the 8 rings.
+@export("course_init")
+pub fn course_init(mut c: CourseState) {
+    course_reset(mut c)
+}
+
+/// Ring x coordinate. `idx` is an i64 ring index (0..7).
+@export("ring_x")
+pub fn ring_x(c: CourseState, idx: i64) -> f64 {
+    let clamped = std.num.clamp(idx, 0, COURSE_RINGS - 1).to_u64()
+    c.rings[clamped * 3]
+}
+
+/// Ring y coordinate.
+@export("ring_y")
+pub fn ring_y(c: CourseState, idx: i64) -> f64 {
+    let clamped = std.num.clamp(idx, 0, COURSE_RINGS - 1).to_u64()
+    c.rings[clamped * 3 + 1]
+}
+
+/// Ring z coordinate.
+@export("ring_z")
+pub fn ring_z(c: CourseState, idx: i64) -> f64 {
+    let clamped = std.num.clamp(idx, 0, COURSE_RINGS - 1).to_u64()
+    c.rings[clamped * 3 + 2]
+}
+
+/// Index of the ring the pilot must thread next (0..7).
+@export("active_ring")
+pub fn active_ring(c: CourseState) -> i64 {
+    c.active
+}
+
+/// How many rings have been cleared so far.
+@export("rings_cleared")
+pub fn rings_cleared(c: CourseState) -> i64 {
+    c.cleared
+}
+
+/// Course timer in seconds.
+@export("course_time")
+pub fn course_time(c: CourseState) -> f64 {
+    c.timer
+}
+
+/// Best completed 8-ring lap time in seconds (0 if not yet completed).
+@export("course_best_time")
+pub fn course_best_time(c: CourseState) -> f64 {
+    c.best_time
+}
+
+/// Elapsed seconds when the most recent ring was cleared.
+@export("course_last_split")
+pub fn course_last_split(c: CourseState) -> f64 {
+    c.last_split
+}
+
+/// Number of completed 8-ring laps.
+@export("course_laps")
+pub fn course_laps(c: CourseState) -> i64 {
+    c.laps
+}
+
+/// Shift all 8 rings along Z (keeps rings aligned with endless canyon wrap).
+@export("course_shift_z")
+pub fn course_shift_z(mut c: CourseState, dz: f64) {
+    for i in 0..8 {
+        c.rings[i * 3 + 2] = c.rings[i * 3 + 2] + dz
+    }
+}
+
+/// Adjust the ring pass-detection radius (metres, clamped 3.5..12.0).
+@export("course_set_radius")
+pub fn course_set_radius(mut c: CourseState, r: f64) {
+    c.radius = std.f64.clamp(r, 3.5, 12.0)
+}
+
+/// Advance the course timer by `dt` and test the active ring against the
+/// board position (px, py, pz). Returns 1 when the active ring is passed
+/// (cleared count increments, active index advances and wraps at 8), else 0.
+/// Detection is a sphere of `radius` metres around the ring centre.
+@export("course_step")
+pub fn course_step(mut c: CourseState, dt: f64, px: f64, py: f64, pz: f64) -> i64 {
+    c.timer = c.timer + dt
+    let i = c.active.to_u64()
+    let dx = px - c.rings[i * 3]
+    let dy = py - c.rings[i * 3 + 1]
+    let dz = pz - c.rings[i * 3 + 2]
+    let d2 = dx * dx + dy * dy + dz * dz
+    let r = c.radius
+    if d2 < r * r {
+        c.last_split = c.timer
+        c.cleared = c.cleared + 1
+        c.active = c.active + 1
+        if c.active >= COURSE_RINGS {
+            c.active = 0
+            c.laps = c.laps + 1
+            if c.best_time <= 0.0 || c.timer < c.best_time {
+                c.best_time = c.timer
+            }
+            c.timer = 0.0
+        }
+        return 1
+    }
+    return 0
+}
+
+// ---- course tests ----------------------------------------------------------
+
+fn course_body() -> CourseState {
+    let c = CourseState { }
+    course_reset(mut c)
+    c
+}
+
+test "course lays out 8 rings at deterministic coordinates" {
+    let c = course_body()
+    assert active_ring(c) == 0
+    assert rings_cleared(c) == 0
+    assert near(course_time(c), 0.0, 1e-9)
+    assert near(ring_x(c, 0), 0.0, 1e-9)
+    assert near(ring_z(c, 0), -60.0, 1e-9)
+    assert near(ring_z(c, 7), -(60.0 + 7.0 * 85.0), 1e-9)
+    // every ring stays inside the canyon profile
+    let n: u64 = COURSE_RINGS.to_u64()
+    for i in 0..n {
+        let idx: i64 = i.to_i64()
+        assert fabs(ring_x(c, idx)) <= 12.0 + 1e-9
+        assert ring_y(c, idx) >= 4.0 - 1e-9
+        assert ring_y(c, idx) <= 12.0 + 1e-9
+    }
+}
+
+test "course timer advances with dt and a miss does not clear" {
+    let c = course_body()
+    let passed = course_step(mut c, 0.5, 100.0, 100.0, 100.0)
+    assert passed == 0
+    assert near(course_time(c), 0.5, 1e-9)
+    assert rings_cleared(c) == 0
+    assert active_ring(c) == 0
+}
+
+test "passing the active ring increments cleared and advances active" {
+    let c = course_body()
+    let rx = ring_x(c, 0)
+    let ry = ring_y(c, 0)
+    let rz = ring_z(c, 0)
+    let passed = course_step(mut c, 0.016, rx, ry, rz)
+    assert passed == 1
+    assert rings_cleared(c) == 1
+    assert active_ring(c) == 1
+    assert near(course_time(c), 0.016, 1e-9)
+}
+
+test "a ring only clears inside the pass radius" {
+    let c = course_body()
+    let rx = ring_x(c, 0)
+    let ry = ring_y(c, 0)
+    let rz = ring_z(c, 0)
+    // just inside the radius
+    let inside = course_step(mut c, 0.016, rx + 3.0, ry, rz)
+    assert inside == 1
+    // a fresh course, just outside the radius
+    let c2 = course_body()
+    let rx2 = ring_x(c2, 0)
+    let ry2 = ring_y(c2, 0)
+    let rz2 = ring_z(c2, 0)
+    let outside = course_step(mut c2, 0.016, rx2 + 9.0, ry2, rz2)
+    assert outside == 0
+    assert rings_cleared(c2) == 0
+}
+
+test "all 8 rings clear in sequence and the course loops" {
+    let c = course_body()
+    let n: u64 = COURSE_RINGS.to_u64()
+    for i in 0..n {
+        let idx: i64 = i.to_i64()
+        let rx = ring_x(c, idx)
+        let ry = ring_y(c, idx)
+        let rz = ring_z(c, idx)
+        let passed = course_step(mut c, 0.016, rx, ry, rz)
+        assert passed == 1
+        assert rings_cleared(c) == idx + 1
+    }
+    assert active_ring(c) == 0
+    assert rings_cleared(c) == 8
+    assert course_laps(c) == 1
+    assert course_best_time(c) > 0.0
+    assert near(course_time(c), 0.0, 1e-9)
+    assert course_last_split(c) > 0.0
+}
+
+test "AMO altitude hold keeps the board poised at target altitude without Space" {
+    let b = mode_body(1, 8.0)
+    aero_set_hover_hold(mut b, 1, 8.0)
+    let after = run(b, 3.0, 0.0, 0.0, 0.0, 0.0)
+    assert near(after.py, 8.0, 0.35)
+    assert near(after.vy, 0.0, 0.25)
+}
+
+test "afterburner boost surges climb and drains energy then recharges" {
+    let b = mode_body(0, 12.0)
+    aero_set_boost(mut b, 1)
+    let boosted = run(b, 1.2, 1.0, 1.0, 0.0, 0.0)
+    let plain = run(mode_body(0, 12.0), 1.2, 1.0, 1.0, 0.0, 0.0)
+    assert boosted.vy > plain.vy + 1.0
+    assert fabs(boosted.vz) > fabs(plain.vz)
+    assert boosted.energy < 0.9
+    aero_set_boost(mut boosted, 0)
+    let e_low = boosted.energy
+    let recharged = run(boosted, 2.0, hover_lift(), 0.0, 0.0, 0.0)
+    assert recharged.energy > e_low + 0.08
+}
+
+test "course_shift_z translates all eight rings cleanly" {
+    let c = course_body()
+    let z0 = ring_z(c, 0)
+    let z7 = ring_z(c, 7)
+    course_shift_z(mut c, 800.0)
+    assert near(ring_z(c, 0), z0 + 800.0, 1e-9)
+    assert near(ring_z(c, 7), z7 + 800.0, 1e-9)
+}

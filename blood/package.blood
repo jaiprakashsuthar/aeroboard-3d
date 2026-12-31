@@ -1,0 +1,11 @@
+Package {
+    name: "aeroboard_3d"
+    version: "0.4.0"
+    ffi: Ffi { symbols: [
+        "aero_field_count", "aero_init", "aero_step", "aero_set_mode", "aero_toggle_mode",
+        "aero_set_boost", "aero_set_hover_hold", "aero_shift_z",
+        "course_init", "course_step", "course_shift_z", "course_set_radius",
+        "ring_x", "ring_y", "ring_z", "active_ring", "rings_cleared", "course_time",
+        "course_best_time", "course_last_split", "course_laps",
+    ] }
+}
