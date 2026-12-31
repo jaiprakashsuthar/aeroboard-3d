@@ -1,0 +1,417 @@
+/// Aeroboard flight-cell core.
+///
+/// The board owns ten ducted lift rotors (five per rail, nose to tail) and flies
+/// toward -Z in the renderer. This module owns every value that changes with
+/// time: forward travel, lateral and vertical spring dynamics, bank/pitch/yaw,
+/// boost energy, per-rotor thrust, and rotor RPM. The Three.js renderer only
+/// consumes the outputs; it never integrates physics.
+///
+/// Boundary: opaque `u64` handles from `std.hot.box_new`, scalar arguments and
+/// returns, and no host imports. Angles are radians in Three.js conventions:
+/// yaw about +Y (positive turns the nose toward -X), pitch about +X (positive
+/// raises the nose), roll about +Z (positive lifts the right rail).
+namespace aeroboard.core
+
+const ROTOR_COUNT: u32 = 10
+const LANE_LIMIT: f32 = 8.4
+const ALT_LIMIT_LO: f32 = 4.6
+const ALT_LIMIT_HI: f32 = 10.8
+const CRUISE_SPEED: f32 = 35.6
+const MIN_SPEED: f32 = 9.0
+const MAX_SPEED: f32 = 51.0
+const BOOST_DRAIN: f32 = 0.100
+const BOOST_REGEN: f32 = 0.034
+
+@repr(C)
+pub struct FlightState {
+    distance: f32,
+    lateral: f32,
+    lateral_vel: f32,
+    altitude: f32,
+    vertical_vel: f32,
+    speed: f32,
+    yaw: f32,
+    roll: f32,
+    pitch: f32,
+    energy: f32,
+    boost_mix: f32,
+    thruster: f32,
+    g_load: f32,
+    time: f32,
+    ticks: u64,
+    rotors: [f32; 10],
+    rpm: [f32; 10]
+}
+
+priv fn clampf(x: f32, lo: f32, hi: f32) -> f32 {
+    if x < lo { lo } else if x > hi { hi } else { x }
+}
+
+priv fn absf(x: f32) -> f32 {
+    if x < 0.0 { -x } else { x }
+}
+
+/// Lateral racing line in metres at a given forward distance. The autopilot
+/// never leaves this lane; manual steering offsets the target by up to 5.6 m.
+priv fn route_x(dist: f32) -> f32 {
+    let a: f32 = std.f32.sin(dist * 0.0165)
+    let b: f32 = std.f32.sin(dist * 0.0405 + 1.25)
+    4.6 * a + 1.55 * b
+}
+
+/// Hover ceiling of the canyon run in metres above the grid floor.
+priv fn route_alt(dist: f32) -> f32 {
+    let a: f32 = std.f32.sin(dist * 0.0115 + 0.4)
+    let b: f32 = std.f32.sin(dist * 0.0310 + 2.1)
+    7.4 + 0.95 * a + 0.35 * b
+}
+
+pub fn initial_state() -> FlightState {
+    let x0: f32 = route_x(0.0)
+    let alt0: f32 = route_alt(0.0)
+    FlightState {
+        distance: 0.0,
+        lateral: x0,
+        lateral_vel: 0.0,
+        altitude: alt0,
+        vertical_vel: 0.0,
+        speed: CRUISE_SPEED,
+        yaw: 0.0,
+        roll: 0.0,
+        pitch: -0.018,
+        energy: 1.0,
+        boost_mix: 0.0,
+        thruster: 0.42,
+        g_load: 1.0,
+        time: 0.0,
+        ticks: 0,
+        rotors: [0.86, 0.86, 0.86, 0.86, 0.86, 0.86, 0.86, 0.86, 0.86, 0.86],
+        rpm: [82.0, 82.0, 82.0, 82.0, 82.0, 82.0, 82.0, 82.0, 82.0, 82.0]
+    }
+}
+
+/// Advance the flight cell by `dt_raw` seconds. Inputs are clamped so a
+/// dropped frame or a stuck key can never launch the board out of the canyon.
+/// Returns the new forward speed in m/s.
+pub fn advance(mut s: FlightState, dt_raw: f32, steer_raw: f32, throttle_raw: f32, boost_raw: f32) -> f32 {
+    let dt: f32 = clampf(dt_raw, 0.0005, 0.05)
+    let steer: f32 = clampf(steer_raw, -1.0, 1.0)
+    let throttle: f32 = clampf(throttle_raw, -1.0, 1.0)
+    let wants_boost: bool = boost_raw > 0.5 && s.energy > 0.02
+
+    // Boost spools, drains the cell, and recovers when released.
+    let mix_target: f32 = if wants_boost { 1.0 } else { 0.0 }
+    s.boost_mix += (mix_target - s.boost_mix) * (1.0 - std.f32.exp(-5.0 * dt))
+    if wants_boost {
+        s.energy = clampf(s.energy - BOOST_DRAIN * dt, 0.0, 1.0)
+    } else {
+        s.energy = clampf(s.energy + BOOST_REGEN * dt, 0.0, 1.0)
+    }
+
+    // Forward travel. The autopilot breathes the pace; manual throttle adds.
+    let pace: f32 = CRUISE_SPEED + 1.8 * std.f32.sin(s.distance * 0.0110 + 0.6)
+    let speed_target: f32 = clampf(pace + throttle * 13.0 + s.boost_mix * 11.5, MIN_SPEED, MAX_SPEED)
+    let accel_long: f32 = clampf((speed_target - s.speed) * 0.9, -9.0, 7.5)
+    s.speed = clampf(s.speed + accel_long * dt, MIN_SPEED, MAX_SPEED)
+    s.distance += s.speed * dt
+
+    // Lateral spring follows the route plus the pilot's steering offset.
+    let line: f32 = route_x(s.distance)
+    let target_x: f32 = clampf(line + steer * 5.6, -LANE_LIMIT, LANE_LIMIT)
+    let err_x: f32 = target_x - s.lateral
+    let desired_vx: f32 = clampf(err_x * 1.9, -8.5, 8.5)
+    let accel_lat: f32 = clampf((desired_vx - s.lateral_vel) * 3.6, -12.0, 12.0)
+    s.lateral_vel += accel_lat * dt
+    s.lateral += s.lateral_vel * dt
+    if s.lateral > LANE_LIMIT {
+        s.lateral = LANE_LIMIT
+        s.lateral_vel = clampf(s.lateral_vel, -8.5, 0.0)
+    }
+    if s.lateral < -LANE_LIMIT {
+        s.lateral = -LANE_LIMIT
+        s.lateral_vel = clampf(s.lateral_vel, 0.0, 8.5)
+    }
+
+    // Hover height is a critically damped spring toward the ceiling line.
+    let alt_target: f32 = route_alt(s.distance)
+    let heave: f32 = clampf((alt_target - s.altitude) * 2.4 - s.vertical_vel * 2.6, -7.0, 7.0)
+    s.vertical_vel += heave * dt
+    s.altitude += s.vertical_vel * dt
+    if s.altitude > ALT_LIMIT_HI {
+        s.altitude = ALT_LIMIT_HI
+        s.vertical_vel = clampf(s.vertical_vel, -7.0, 0.0)
+    }
+    if s.altitude < ALT_LIMIT_LO {
+        s.altitude = ALT_LIMIT_LO
+        s.vertical_vel = clampf(s.vertical_vel, 0.0, 7.0)
+    }
+
+    // Attitude follows velocity and control authority with first-order lag.
+    let yaw_target: f32 = std.f32.atan2(-s.lateral_vel, clampf(s.speed, 8.0, MAX_SPEED)) * 0.95 - steer * 0.10
+    s.yaw += (yaw_target - s.yaw) * (1.0 - std.f32.exp(-6.0 * dt))
+    let roll_target: f32 = clampf(-accel_lat * 0.050 - s.lateral_vel * 0.010 - steer * 0.20, -0.48, 0.48)
+    s.roll += (roll_target - s.roll) * (1.0 - std.f32.exp(-7.0 * dt))
+    let pitch_target: f32 = clampf(-0.016 + throttle * 0.035 + s.boost_mix * 0.085 + accel_long * 0.004, -0.07, 0.16)
+    s.pitch += (pitch_target - s.pitch) * (1.0 - std.f32.exp(-5.0 * dt))
+
+    // Ten rotors: common lift demand plus roll differential, fore/aft pitch
+    // trim, a per-rotor ripple, and boost spool. Left = 0..4, right = 5..9.
+    let lift: f32 = clampf(1.0 + (alt_target - s.altitude) * 0.20 + s.vertical_vel * 0.12, 0.60, 1.40)
+    let diff: f32 = clampf(-s.roll * 0.38 - accel_lat * 0.008, -0.26, 0.26)
+    let spool: f32 = 1.0 - std.f32.exp(-6.5 * dt)
+    let rpm_lag: f32 = 1.0 - std.f32.exp(-4.2 * dt)
+    for i: u64 in 0..10 {
+        let idx: f32 = i.to_f32()
+        let fore_aft: f32 = idx / 2.0 - 1.0
+        let ripple: f32 = 0.015 * std.f32.sin(s.time * (2.1 + idx * 0.31) + idx * 1.7)
+        let trim: f32 = if i % 2 == 0 { 0.018 } else { -0.018 }
+        let lean: f32 = if i < 5 { diff } else { -diff }
+        let target_rotor: f32 = clampf(lift + fore_aft * s.pitch * 0.30 + ripple + trim + lean + s.boost_mix * 0.10, 0.25, 1.48)
+        s.rotors[i] = s.rotors[i] + (target_rotor - s.rotors[i]) * spool
+        let rpm_target: f32 = 60.0 + s.rotors[i] * 36.0 + s.boost_mix * 26.0
+        s.rpm[i] = s.rpm[i] + (rpm_target - s.rpm[i]) * rpm_lag
+    }
+
+    s.thruster = clampf(0.32 + 0.22 * (s.speed - CRUISE_SPEED) / 10.0 + 0.38 * s.boost_mix + 0.10 * throttle, 0.0, 1.0)
+    s.g_load = clampf(1.0 + absf(accel_lat) / 9.81 + absf(heave) * 0.025, 0.3, 3.5)
+    s.time += dt
+    s.ticks += 1
+    s.speed
+}
+
+// ── WASM boundary ────────────────────────────────────────────────────────────
+
+@export("ab_new")
+pub fn ab_new() -> u64 {
+    std.hot.box_new(initial_state())
+}
+
+@export("ab_drop")
+pub fn ab_drop(handle: u64) {
+    std.hot.box_drop<FlightState>(handle)
+}
+
+@export("ab_step")
+pub fn ab_step(handle: u64, dt: f32, steer: f32, throttle: f32, boost: f32) -> f32 {
+    std.hot.with_box_mut(handle) { mut s: FlightState =>
+        advance(mut s, dt, steer, throttle, boost)
+    }
+}
+
+@export("ab_distance")
+pub fn ab_distance(handle: u64) -> f32 {
+    std.hot.with_box(handle) { s: FlightState => s.distance }
+}
+
+@export("ab_lateral")
+pub fn ab_lateral(handle: u64) -> f32 {
+    std.hot.with_box(handle) { s: FlightState => s.lateral }
+}
+
+@export("ab_lateral_vel")
+pub fn ab_lateral_vel(handle: u64) -> f32 {
+    std.hot.with_box(handle) { s: FlightState => s.lateral_vel }
+}
+
+@export("ab_altitude")
+pub fn ab_altitude(handle: u64) -> f32 {
+    std.hot.with_box(handle) { s: FlightState => s.altitude }
+}
+
+@export("ab_vertical_vel")
+pub fn ab_vertical_vel(handle: u64) -> f32 {
+    std.hot.with_box(handle) { s: FlightState => s.vertical_vel }
+}
+
+@export("ab_speed")
+pub fn ab_speed(handle: u64) -> f32 {
+    std.hot.with_box(handle) { s: FlightState => s.speed }
+}
+
+@export("ab_yaw")
+pub fn ab_yaw(handle: u64) -> f32 {
+    std.hot.with_box(handle) { s: FlightState => s.yaw }
+}
+
+@export("ab_roll")
+pub fn ab_roll(handle: u64) -> f32 {
+    std.hot.with_box(handle) { s: FlightState => s.roll }
+}
+
+@export("ab_pitch")
+pub fn ab_pitch(handle: u64) -> f32 {
+    std.hot.with_box(handle) { s: FlightState => s.pitch }
+}
+
+@export("ab_energy")
+pub fn ab_energy(handle: u64) -> f32 {
+    std.hot.with_box(handle) { s: FlightState => s.energy }
+}
+
+@export("ab_boost")
+pub fn ab_boost(handle: u64) -> f32 {
+    std.hot.with_box(handle) { s: FlightState => s.boost_mix }
+}
+
+@export("ab_thruster")
+pub fn ab_thruster(handle: u64) -> f32 {
+    std.hot.with_box(handle) { s: FlightState => s.thruster }
+}
+
+@export("ab_gload")
+pub fn ab_gload(handle: u64) -> f32 {
+    std.hot.with_box(handle) { s: FlightState => s.g_load }
+}
+
+@export("ab_time")
+pub fn ab_time(handle: u64) -> f32 {
+    std.hot.with_box(handle) { s: FlightState => s.time }
+}
+
+/// Thrust of rotor `index` in rotor units (0.25..1.48); 0 for out-of-range.
+@export("ab_rotor")
+pub fn ab_rotor(handle: u64, index: u32) -> f32 {
+    std.hot.with_box(handle) { s: FlightState =>
+        let i: u64 = index.to_u64()
+        if i < 10 { s.rotors[i] } else { 0.0 }
+    }
+}
+
+/// Shaft speed of rotor `index` in radians per second; 0 for out-of-range.
+@export("ab_rpm")
+pub fn ab_rpm(handle: u64, index: u32) -> f32 {
+    std.hot.with_box(handle) { s: FlightState =>
+        let i: u64 = index.to_u64()
+        if i < 10 { s.rpm[i] } else { 0.0 }
+    }
+}
+
+// ── Tests ────────────────────────────────────────────────────────────────────
+
+test "flight boots with ten rotors and a full cell" {
+    let h = ab_new()
+    assert ab_speed(h) > 34.0 && ab_speed(h) < 37.0
+    assert ab_energy(h) == 1.0
+    assert ab_altitude(h) > 6.0 && ab_altitude(h) < 9.0
+    assert ab_distance(h) == 0.0
+    for i: u64 in 0..10 {
+        let j: u32 = i.to_u32()
+        assert ab_rotor(h, j) > 0.8 && ab_rotor(h, j) < 0.92
+        assert ab_rpm(h, j) > 75.0
+    }
+    assert ab_rotor(h, 10) == 0.0
+    assert ab_rpm(h, 10) == 0.0
+    ab_drop(h)
+}
+
+test "flight holds a stable canyon hover for twenty four seconds" {
+    let h = ab_new()
+    let i: u64 = 0
+    while i < 1500 {
+        let _ = ab_step(h, 0.016, 0.0, 0.0, 0.0)
+        i += 1
+    }
+    assert ab_distance(h) > 800.0
+    assert ab_speed(h) > 29.0 && ab_speed(h) < 45.0
+    assert ab_altitude(h) > 5.2 && ab_altitude(h) < 10.2
+    assert ab_lateral(h) > -8.5 && ab_lateral(h) < 8.5
+    assert absf(ab_roll(h)) < 0.48
+    assert absf(ab_yaw(h)) < 0.35
+    assert ab_energy(h) > 0.9
+    let i2: u64 = 0
+    while i2 < 10 {
+        assert ab_rotor(h, i2.to_u32()) > 0.5 && ab_rotor(h, i2.to_u32()) < 1.4
+        assert ab_rpm(h, i2.to_u32()) > 70.0
+        i2 += 1
+    }
+    ab_drop(h)
+}
+
+test "flight boost drains the cell then recovers" {
+    let h = ab_new()
+    let i: u64 = 0
+    while i < 600 {
+        let _ = ab_step(h, 0.016, 0.0, 0.0, 0.0)
+        i += 1
+    }
+    let v0: f32 = ab_speed(h)
+    let e0: f32 = ab_energy(h)
+    let j: u64 = 0
+    while j < 300 {
+        let _ = ab_step(h, 0.016, 0.0, 0.5, 1.0)
+        j += 1
+    }
+    let v1: f32 = ab_speed(h)
+    let e1: f32 = ab_energy(h)
+    assert v1 > v0 + 4.0
+    assert v1 < 51.1
+    assert e1 < e0 - 0.25
+    assert ab_boost(h) > 0.8
+    assert ab_thruster(h) > 0.5
+    let k: u64 = 0
+    while k < 600 {
+        let _ = ab_step(h, 0.016, 0.0, 0.0, 0.0)
+        k += 1
+    }
+    assert ab_boost(h) < 0.2
+    assert ab_energy(h) > e1 + 0.1
+    ab_drop(h)
+}
+
+test "flight banks right and keeps all ten rotors alive on hard steer" {
+    let h = ab_new()
+    let i: u64 = 0
+    while i < 240 {
+        let _ = ab_step(h, 0.016, 1.0, 0.0, 0.0)
+        i += 1
+    }
+    assert ab_lateral(h) > 5.5 && ab_lateral(h) <= 8.4
+    assert ab_lateral_vel(h) >= 0.0
+    assert ab_roll(h) < -0.12
+    assert ab_yaw(h) < -0.04
+    assert ab_rotor(h, 2) > ab_rotor(h, 7) + 0.02
+    let j: u64 = 0
+    while j < 10 {
+        assert ab_rotor(h, j.to_u32()) > 0.25 && ab_rotor(h, j.to_u32()) < 1.5
+        j += 1
+    }
+    ab_drop(h)
+}
+
+test "flight steering left mirrors the bank" {
+    let h = ab_new()
+    let i: u64 = 0
+    while i < 240 {
+        let _ = ab_step(h, 0.016, -1.0, 0.0, 0.0)
+        i += 1
+    }
+    assert ab_lateral(h) < 0.0 && ab_lateral(h) >= -8.4
+    assert ab_roll(h) > 0.12
+    assert ab_yaw(h) > 0.04
+    assert ab_rotor(h, 2) < ab_rotor(h, 7) - 0.02
+    ab_drop(h)
+}
+
+test "flight cell is deterministic across two handles" {
+    let a = ab_new()
+    let b = ab_new()
+    let i: u64 = 0
+    while i < 360 {
+        let t: f32 = i.to_f32() * 0.016
+        let st: f32 = std.f32.sin(t * 1.1)
+        let th: f32 = std.f32.sin(t * 0.43 + 0.5) * 0.6
+        let bo: f32 = if i > 180 { 1.0 } else { 0.0 }
+        let _ = ab_step(a, 0.016, st, th, bo)
+        let _ = ab_step(b, 0.016, st, th, bo)
+        i += 1
+    }
+    assert absf(ab_speed(a) - ab_speed(b)) < 0.00001
+    assert absf(ab_distance(a) - ab_distance(b)) < 0.001
+    assert absf(ab_lateral(a) - ab_lateral(b)) < 0.00001
+    assert absf(ab_altitude(a) - ab_altitude(b)) < 0.00001
+    assert absf(ab_roll(a) - ab_roll(b)) < 0.00001
+    assert absf(ab_rotor(a, 3) - ab_rotor(b, 3)) < 0.00001
+    assert absf(ab_rpm(a, 8) - ab_rpm(b, 8)) < 0.001
+    ab_drop(a)
+    ab_drop(b)
+}
